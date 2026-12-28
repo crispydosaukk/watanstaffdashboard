@@ -169,10 +169,16 @@ exports.processScheduledNotifications = functions.pubsub.schedule('every 1 minut
     const notificationsRef = admin.firestore().collection("notifications");
     const snapshot = await notificationsRef
       .where("status", "==", "scheduled")
-      .where("scheduled_for", "<=", now)
       .get();
 
-    if (snapshot.empty) {
+    const nowMs = now.toMillis();
+    const dueDocs = snapshot.docs.filter((docSnap) => {
+      const sf = docSnap.data().scheduled_for;
+      const sfMs = sf?.toMillis ? sf.toMillis() : (sf ? new Date(sf).getTime() : null);
+      return sfMs !== null && sfMs <= nowMs;
+    });
+
+    if (dueDocs.length === 0) {
       console.log("No scheduled notifications to process.");
       return null;
     }
@@ -180,7 +186,7 @@ exports.processScheduledNotifications = functions.pubsub.schedule('every 1 minut
     const batch = admin.firestore().batch();
     const messagingPromises = [];
 
-    snapshot.docs.forEach((docSnap) => {
+    dueDocs.forEach((docSnap) => {
       const data = docSnap.data();
       
       // 1. Prepare push notification
@@ -264,10 +270,143 @@ exports.processScheduledNotifications = functions.pubsub.schedule('every 1 minut
     // Commit all database updates
     await batch.commit();
 
-    console.log(`Successfully processed ${snapshot.size} scheduled notifications.`);
+    console.log(`Successfully processed ${dueDocs.length} scheduled notifications.`);
     return null;
   } catch (error) {
     console.error("Error processing scheduled notifications:", error);
     return null;
   }
 });
+
+/**
+ * Helper to convert Firestore Timestamp / Date / ISO string to JS Date.
+ */
+function toJsDate(value) {
+  if (!value) return null;
+  if (typeof value.toDate === "function") return value.toDate();
+  const d = value instanceof Date ? value : new Date(value);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+/**
+ * Trigger: Whenever an attendance record's clock_out is set/updated/removed,
+ * sum connected shifts (all shifts not separated by a full cooldown gap)
+ * and lock next clock-in until cooldownHours have elapsed if total >= maxShiftHours.
+ */
+exports.enforceShiftCooldown = functions.firestore
+  .document("attendance/{attendanceId}")
+  .onWrite(async (change) => {
+    const after = change.after.exists ? change.after.data() : null;
+    const before = change.before.exists ? change.before.data() : null;
+
+    const staffId = after?.staff_id || before?.staff_id;
+    if (!staffId) return null;
+
+    const beforeOut = toJsDate(before?.clock_out)?.getTime() || null;
+    const afterOut = toJsDate(after?.clock_out)?.getTime() || null;
+
+    // Only evaluate when clock_out changes (e.g. employee clocks out or admin edits/deletes a closed shift)
+    if (beforeOut === afterOut) return null;
+
+    const db = admin.firestore();
+    const staffRef = db.collection("staff").doc(staffId);
+    const staffSnap = await staffRef.get();
+    if (!staffSnap.exists) return null;
+
+    const staffData = staffSnap.data();
+    if (staffData.cooldown_exempt === true) {
+      if (staffData.next_allowed_clock_in_at) {
+        await staffRef.update({ next_allowed_clock_in_at: null });
+      }
+      return null;
+    }
+
+    const restId = after?.restaurant_id || before?.restaurant_id || staffData.restaurant_id || staffData.created_by;
+    let restData = {};
+    if (restId) {
+      const restSnap = await db.collection("restaurants").doc(String(restId)).get();
+      if (restSnap.exists) restData = restSnap.data();
+    }
+
+    const hasUserCustom =
+      Number(staffData.custom_max_shift_hours) > 0 ||
+      Number(staffData.custom_cooldown_hours) > 0;
+    const enabled = hasUserCustom || restData.shift_cooldown_enabled === true;
+
+    const maxShiftHours = Number(
+      staffData.custom_max_shift_hours || restData.max_connected_shift_hours || 0
+    );
+    const cooldownHours = Number(
+      staffData.custom_cooldown_hours || restData.reclock_in_cooldown_hours || 0
+    );
+
+    if (!enabled || maxShiftHours <= 0 || cooldownHours <= 0) {
+      return null;
+    }
+
+    const attendanceSnap = await db
+      .collection("attendance")
+      .where("staff_id", "==", staffId)
+      .get();
+
+    const resetAt = toJsDate(staffData.cooldown_reset_at);
+    const sessions = [];
+
+    attendanceSnap.forEach((docSnap) => {
+      const d = docSnap.data();
+      const cin = toJsDate(d.clock_in);
+      const cout = toJsDate(d.clock_out);
+      if (!cin || !cout || cout <= cin) return;
+      if (resetAt && cout <= resetAt) return;
+      sessions.push({ cin, cout });
+    });
+
+    if (sessions.length === 0) {
+      await staffRef.update({
+        next_allowed_clock_in_at: null,
+        last_connected_hours: 0,
+      });
+      return null;
+    }
+
+    // Sort newest clock_out first
+    sessions.sort((a, b) => b.cout.getTime() - a.cout.getTime());
+
+    const cooldownMs = cooldownHours * 3600 * 1000;
+    const latest = sessions[0];
+    let connectedMs = latest.cout.getTime() - latest.cin.getTime();
+    let windowStartCin = latest.cin.getTime();
+
+    // Walk backwards through connected shifts until a full rest gap (>= cooldownMs) is found
+    for (let i = 1; i < sessions.length; i++) {
+      const older = sessions[i];
+      const gapMs = windowStartCin - older.cout.getTime();
+      if (gapMs >= cooldownMs) {
+        break;
+      }
+      connectedMs += older.cout.getTime() - older.cin.getTime();
+      if (older.cin.getTime() < windowStartCin) {
+        windowStartCin = older.cin.getTime();
+      }
+    }
+
+    const connectedHours = Number((connectedMs / (3600 * 1000)).toFixed(2));
+
+    if (connectedHours >= maxShiftHours) {
+      const lockUntil = new Date(latest.cout.getTime() + cooldownMs);
+      if (lockUntil > new Date()) {
+        await staffRef.update({
+          next_allowed_clock_in_at: admin.firestore.Timestamp.fromDate(lockUntil),
+          last_connected_hours: connectedHours,
+          cooldown_triggered_at: admin.firestore.Timestamp.fromDate(latest.cout),
+        });
+        return null;
+      }
+    }
+
+    await staffRef.update({
+      next_allowed_clock_in_at: null,
+      last_connected_hours: connectedHours,
+    });
+    return null;
+  });

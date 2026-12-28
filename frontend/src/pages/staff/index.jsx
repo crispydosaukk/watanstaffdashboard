@@ -10,12 +10,23 @@ import { useAuth } from "../../context/AuthContext";
 import { db, storage, secondaryAuth, functionsInstance } from "../../lib/firebase";
 import { collection, query, onSnapshot, doc, getDoc, updateDoc, addDoc, deleteDoc, where, getDocs, orderBy, setDoc, writeBatch, serverTimestamp } from "firebase/firestore";
 import { createUserWithEmailAndPassword, signOut } from "firebase/auth";
+import { httpsCallable } from "firebase/functions";
 import DateTime12HrInput from "../../components/common/DateTime12HrInput.jsx";
+import TransferRestaurantModal from "../../components/common/TransferRestaurantModal.jsx";
+import StaffCooldownFields from "../../components/common/StaffCooldownFields.jsx";
+import { canTransferStaff } from "../../utils/staffTransfer";
+import {
+  buildCooldownStaffPayload,
+  formatCooldownRemaining,
+  getActiveLockDate,
+  getInitialCooldownFormState,
+  unlockStaffCooldown
+} from "../../utils/shiftCooldown";
 
 import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import {
   Edit2, Save, Loader2, User, UserCheck, Camera, Briefcase, Shield, Calendar, Eye, EyeOff, Clock, XCircle, Plus,
-  Users, Search, X, Building2, Phone, Mail, ShieldCheck, ShieldOff, ChevronRight, Printer, FileText, Download, Bell, Store, PoundSterling, Trash2, CheckCircle, AlertCircle, ArrowRight, Upload, XIcon, Send
+  Users, Search, X, Building2, Phone, Mail, ShieldCheck, ShieldOff, ChevronRight, Printer, FileText, Download, Bell, Store, PoundSterling, Trash2, CheckCircle, AlertCircle, ArrowRight, ArrowLeftRight, Upload, XIcon, Send, Lock, Unlock
 } from "lucide-react";
 
 const InputField = ({ icon: Icon, label, value, onChange, placeholder, type = "text", required = false, autoComplete = "off" }) => {
@@ -80,6 +91,8 @@ export default function StaffManagement() {
     }
   }, [userData]);
 
+  const canTransfer = useMemo(() => canTransferStaff(userData), [userData]);
+
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [staff, setStaff] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -108,7 +121,30 @@ export default function StaffManagement() {
   const [updatingAttendance, setUpdatingAttendance] = useState(false);
   const [oldEmail, setOldEmail] = useState("");
   const [oldPassword, setOldPassword] = useState("");
+  const [restaurantsMap, setRestaurantsMap] = useState({});
+  const [restaurantsList, setRestaurantsList] = useState([]);
+  const [transferTarget, setTransferTarget] = useState(null);
   const fileInputRef = useRef(null);
+
+  useEffect(() => {
+    const unsubRestaurants = onSnapshot(collection(db, "restaurants"), (snapshot) => {
+      const rMap = {};
+      const rList = [];
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data();
+        const name = data.restaurant_name || "Unknown Restaurant";
+        rMap[docSnap.id] = name;
+        rList.push({ id: docSnap.id, name });
+      });
+      rList.sort((a, b) => a.name.localeCompare(b.name));
+      setRestaurantsMap(rMap);
+      setRestaurantsList(rList);
+    }, (err) => {
+      console.error("Failed to load restaurants:", err);
+    });
+
+    return () => unsubRestaurants();
+  }, []);
 
   useEffect(() => {
     setLoading(true);
@@ -158,6 +194,7 @@ export default function StaffManagement() {
         hourly_rate: item.hourly_rate || "",
         gender: item.gender || "Male",
         dob: item.dob || "",
+        ...getInitialCooldownFormState(item),
       });
       setOldEmail(item.email || "");
       setOldPassword(item.password || "");
@@ -173,6 +210,7 @@ export default function StaffManagement() {
         hourly_rate: "",
         gender: "Male",
         dob: "",
+        ...getInitialCooldownFormState(null),
       });
       setImagePreview(null);
     }
@@ -223,8 +261,10 @@ export default function StaffManagement() {
 
       setSaving(true);
 
+      const { cooldown_mode: _cm, ...cleanFormData } = formData;
       const updates = {
-        ...formData,
+        ...cleanFormData,
+        ...buildCooldownStaffPayload(formData),
         restaurant_id: String(user.uid || ""),
         updated_at: new Date()
       };
@@ -322,6 +362,31 @@ export default function StaffManagement() {
       console.error(err);
       showPopup({ title: "Error", message: "Failed to update status", type: "error" });
     }
+  };
+
+  const handleUnlockCooldown = (member) => {
+    showPopup({
+      title: "Unlock Clock-In?",
+      message: `Allow ${member.full_name} to clock in immediately and reset their connected shift hours?`,
+      type: "confirm",
+      onConfirm: async () => {
+        try {
+          await unlockStaffCooldown(member.id);
+          showPopup({
+            title: "Unlocked",
+            message: `${member.full_name} can now clock in immediately.`,
+            type: "success",
+          });
+        } catch (err) {
+          console.error("Unlock Error:", err);
+          showPopup({
+            title: "Error",
+            message: "Failed to unlock clock-in cooldown.",
+            type: "error",
+          });
+        }
+      },
+    });
   };
 
   const handleDeleteStaff = async (id, name) => {
@@ -1179,7 +1244,9 @@ export default function StaffManagement() {
                     <div key={i} className="h-24 bg-white/5 rounded-3xl animate-pulse" />
                   ))
                 ) : filteredStaff.length > 0 ? (
-                  filteredStaff.map((item) => (
+                  filteredStaff.map((item) => {
+                    const activeLock = getActiveLockDate(item);
+                    return (
                     <motion.div
                       layout
                       key={item.id}
@@ -1223,6 +1290,17 @@ export default function StaffManagement() {
                             {item.employee_id && (
                               <span className="px-3 py-1 text-[11px] font-bold rounded-md border bg-white/5 text-white/30 border-white/10">
                                 {item.employee_id}
+                              </span>
+                            )}
+                            {activeLock && (
+                              <span className="flex items-center gap-1 px-3 py-1 text-[11px] font-bold rounded-md border bg-amber-500/15 text-amber-300 border-amber-500/30">
+                                <Lock size={11} />
+                                Cooldown: {formatCooldownRemaining(activeLock)} left
+                              </span>
+                            )}
+                            {item.cooldown_exempt && (
+                              <span className="px-3 py-1 text-[11px] font-bold rounded-md border bg-white/5 text-white/60 border-white/10">
+                                Cooldown Exempt
                               </span>
                             )}
                           </div>
@@ -1282,6 +1360,24 @@ export default function StaffManagement() {
                             >
                               <Printer size={18} />
                             </button>
+                            {activeLock && (canTransfer || canDeleteStaff) && (
+                              <button
+                                onClick={() => handleUnlockCooldown(item)}
+                                className="p-3 bg-amber-500/15 hover:bg-amber-500/30 text-amber-300 rounded-xl border border-amber-500/30 transition-all active:scale-90"
+                                title="Unlock clock-in cooldown"
+                              >
+                                <Unlock size={18} />
+                              </button>
+                            )}
+                            {canTransfer && (
+                              <button
+                                onClick={() => setTransferTarget(item)}
+                                className="p-3 bg-white/5 hover:bg-purple-500/20 text-white/40 hover:text-purple-400 rounded-xl border border-white/10 transition-all active:scale-90"
+                                title="Shift / Transfer restaurant"
+                              >
+                                <ArrowLeftRight size={18} />
+                              </button>
+                            )}
                             <button
                               onClick={() => handleOpenModal(item)}
                               className="p-3 bg-white/5 hover:bg-[#D0B079]/20 text-white/40 hover:text-[#D0B079] rounded-xl border border-white/10 transition-all active:scale-90"
@@ -1302,7 +1398,7 @@ export default function StaffManagement() {
                         </div>
                       </div>
                     </motion.div>
-                  ))
+                  );})
                 ) : (
                   <div className="py-32 flex flex-col items-center justify-center bg-white/[0.02] border border-dashed border-white/10 rounded-[3rem]">
                     <div className="p-8 bg-white/5 rounded-full mb-8 text-white/10">
@@ -1473,6 +1569,7 @@ export default function StaffManagement() {
                         type="date"
                       />
                     </div>
+                    <StaffCooldownFields formData={formData} setFormData={setFormData} />
                   </div>
                 </div>
 
@@ -2142,6 +2239,14 @@ export default function StaffManagement() {
           </div>
         )}
       </AnimatePresence>
+
+      <TransferRestaurantModal
+        open={!!transferTarget}
+        staffMember={transferTarget}
+        restaurants={restaurantsList}
+        restaurantsMap={restaurantsMap}
+        onClose={() => setTransferTarget(null)}
+      />
 
       <style>{`
         @media print {

@@ -4,10 +4,20 @@ import { getCalculatedTime, calcCalculatedMinutes } from "../../utils/timeRoundi
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Edit2, Save, Loader2, User, Camera, Briefcase, Shield, Calendar, Eye, EyeOff, Clock, XCircle, Plus,
-  Users, Search, X, Building2, Phone, Mail, ShieldCheck, ShieldOff, ChevronRight, Printer, FileText, Download, Bell, Store, PoundSterling, Trash2, Send
+  Users, Search, X, Building2, Phone, Mail, ShieldCheck, ShieldOff, ChevronRight, Printer, FileText, Download, Bell, Store, PoundSterling, Trash2, Send, ArrowLeftRight, Lock, Unlock
 } from "lucide-react";
 import Header from "../../components/common/header.jsx";
 import Sidebar from "../../components/common/sidebar.jsx";
+import TransferRestaurantModal from "../../components/common/TransferRestaurantModal.jsx";
+import StaffCooldownFields from "../../components/common/StaffCooldownFields.jsx";
+import { canTransferStaff } from "../../utils/staffTransfer";
+import {
+  buildCooldownStaffPayload,
+  formatCooldownRemaining,
+  getActiveLockDate,
+  getInitialCooldownFormState,
+  unlockStaffCooldown
+} from "../../utils/shiftCooldown";
 import { db, storage, secondaryAuth, functionsInstance } from "../../lib/firebase";
 import { collection, query, onSnapshot, doc, getDoc, updateDoc, where, getDocs, orderBy, setDoc, deleteDoc, writeBatch, addDoc, serverTimestamp } from "firebase/firestore";
 import { createUserWithEmailAndPassword, signOut } from "firebase/auth";
@@ -140,6 +150,8 @@ export default function AllStaffPage() {
     }
   }, [userData]);
 
+  const canTransfer = useMemo(() => canTransferStaff(userData), [userData]);
+
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [staff, setStaff] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -165,6 +177,7 @@ export default function AllStaffPage() {
   });
   const [oldEmail, setOldEmail] = useState("");
   const [oldPassword, setOldPassword] = useState("");
+  const [oldRestaurantId, setOldRestaurantId] = useState("");
 
   // Attendance state
   const [showAttendanceModal, setShowAttendanceModal] = useState(false);
@@ -187,6 +200,7 @@ export default function AllStaffPage() {
   const [notificationTarget, setNotificationTarget] = useState(null);
   const [sendingNotification, setSendingNotification] = useState(false);
   const [notificationData, setNotificationData] = useState({ title: "", body: "" });
+  const [transferTarget, setTransferTarget] = useState(null);
 
   useEffect(() => {
     setLoading(true);
@@ -277,10 +291,13 @@ export default function AllStaffPage() {
       hourly_rate: item.hourly_rate || "",
       gender: item.gender || "Male",
       dob: item.dob || "",
-      restaurant_id: item.restaurant_id || ""
+      restaurant_id: item.restaurant_id || item.created_by || "",
+      profile_image: item.profile_image || "",
+      ...getInitialCooldownFormState(item),
     });
     setOldEmail(item.email || "");
     setOldPassword(item.password || "");
+    setOldRestaurantId(item.restaurant_id || item.created_by || "");
     setImagePreview(null); // Will be handled by Avatar or similar logic if needed
     setImageFile(null);
     setShowModal(true);
@@ -640,6 +657,31 @@ export default function AllStaffPage() {
     } catch {
       showPopup({ title: "Error", message: "Failed to update status", type: "error" });
     }
+  };
+
+  const handleUnlockCooldown = (member) => {
+    showPopup({
+      title: "Unlock Clock-In?",
+      message: `Allow ${member.full_name} to clock in immediately and reset their connected shift hours?`,
+      type: "confirm",
+      onConfirm: async () => {
+        try {
+          await unlockStaffCooldown(member.id);
+          showPopup({
+            title: "Unlocked",
+            message: `${member.full_name} can now clock in immediately.`,
+            type: "success",
+          });
+        } catch (err) {
+          console.error("Unlock Error:", err);
+          showPopup({
+            title: "Error",
+            message: "Failed to unlock clock-in cooldown.",
+            type: "error",
+          });
+        }
+      },
+    });
   };
 
   const handleDeleteStaff = async (id, name) => {
@@ -1087,16 +1129,10 @@ export default function AllStaffPage() {
     printWindow.document.close();
   };
 
-  const handleSave = async (e) => {
-    e.preventDefault();
-    if (!formData.full_name || !formData.email) {
-      showPopup({ title: "Required", message: "Name and Email are mandatory", type: "warning" });
-      return;
-    }
-
+  const executeSave = async () => {
     setSaving(true);
     try {
-      let photoUrl = imagePreview;
+      let photoUrl = imagePreview || formData.profile_image || "";
 
       if (imageFile) {
         const fileRef = ref(storage, `profiles/${editingId || Date.now()}`);
@@ -1104,6 +1140,7 @@ export default function AllStaffPage() {
         photoUrl = await getDownloadURL(fileRef);
       }
 
+      const targetRestId = canTransfer ? (formData.restaurant_id || "") : oldRestaurantId;
       const staffData = {
         full_name: formData.full_name,
         email: formData.email,
@@ -1112,8 +1149,11 @@ export default function AllStaffPage() {
         hourly_rate: formData.hourly_rate || "",
         gender: formData.gender || "Male",
         dob: formData.dob || "",
-        restaurant_id: formData.restaurant_id || "",
+        restaurant_id: targetRestId,
+        restaurant_name: targetRestId ? (restaurantsMap[targetRestId] || "") : "",
+        ...(targetRestId ? { created_by: targetRestId } : {}),
         profile_image: photoUrl || "",
+        ...buildCooldownStaffPayload(formData),
         updated_at: serverTimestamp()
       };
 
@@ -1155,6 +1195,31 @@ export default function AllStaffPage() {
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSave = async (e) => {
+    e.preventDefault();
+    if (!formData.full_name || !formData.email) {
+      showPopup({ title: "Required", message: "Name and Email are mandatory", type: "warning" });
+      return;
+    }
+
+    const targetRestId = formData.restaurant_id || "";
+    const restaurantChanged = canTransfer && targetRestId && targetRestId !== oldRestaurantId;
+
+    if (restaurantChanged) {
+      const fromName = (oldRestaurantId ? restaurantsMap[oldRestaurantId] : null) || "Current Restaurant";
+      const toName = restaurantsMap[targetRestId] || "Selected Restaurant";
+      showPopup({
+        title: "Confirm Staff Transfer",
+        message: `Move ${formData.full_name} from ${fromName} to ${toName} and save profile changes?`,
+        type: "confirm",
+        onConfirm: executeSave,
+      });
+      return;
+    }
+
+    await executeSave();
   };
 
 
@@ -1313,7 +1378,9 @@ export default function AllStaffPage() {
 
                     {/* Staff Grid */}
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-1 gap-4">
-                      {members.map((s, si) => (
+                      {members.map((s, si) => {
+                        const activeLock = getActiveLockDate(s);
+                        return (
                         <motion.div key={s.id}
                           initial={{ opacity: 0, x: -16 }} animate={{ opacity: 1, x: 0 }}
                           transition={{ delay: gi * 0.06 + si * 0.04 }}
@@ -1332,6 +1399,17 @@ export default function AllStaffPage() {
                                   }`}>
                                   {s.is_active ? "Active" : "Inactive"}
                                 </span>
+                                {activeLock && (
+                                  <span className="shrink-0 flex items-center gap-1 px-3 py-1 rounded-full text-[11px] font-bold border bg-amber-500/15 text-amber-300 border-amber-500/30">
+                                    <Lock size={11} />
+                                    Cooldown: {formatCooldownRemaining(activeLock)} left
+                                  </span>
+                                )}
+                                {s.cooldown_exempt && (
+                                  <span className="shrink-0 px-2.5 py-1 rounded-full text-[10px] font-bold border bg-white/5 text-white/60 border-white/10">
+                                    Cooldown Exempt
+                                  </span>
+                                )}
                               </div>
                               <div className="flex items-center gap-3">
                                 <p className="text-[#D0B079] text-[11px] font-bold flex items-center gap-1.5 bg-[#D0B079]/5 px-3 py-1 rounded-md">
@@ -1398,6 +1476,24 @@ export default function AllStaffPage() {
                                 >
                                   <Bell size={18} />
                                 </button>
+                                {activeLock && (canTransfer || canDeleteStaff) && (
+                                  <button
+                                    onClick={() => handleUnlockCooldown(s)}
+                                    className="p-3 bg-amber-500/15 hover:bg-amber-500/30 text-amber-300 rounded-xl border border-amber-500/30 transition-all"
+                                    title="Unlock clock-in cooldown"
+                                  >
+                                    <Unlock size={18} />
+                                  </button>
+                                )}
+                                {canTransfer && (
+                                  <button
+                                    onClick={() => setTransferTarget(s)}
+                                    className="p-3 bg-white/5 hover:bg-purple-500/20 text-white/30 hover:text-purple-400 rounded-xl border border-white/5 transition-all"
+                                    title="Shift / Transfer restaurant"
+                                  >
+                                    <ArrowLeftRight size={18} />
+                                  </button>
+                                )}
                                 <button
                                   onClick={() => handleOpenModal(s)}
                                   className="p-3 bg-white/5 hover:bg-[#D0B079]/20 text-white/30 hover:text-[#D0B079] rounded-xl border border-white/5 transition-all"
@@ -1419,7 +1515,7 @@ export default function AllStaffPage() {
                             <span className="text-[#D0B079] text-[10px] font-bold bg-white/5 px-2 py-1 rounded-lg border border-white/5">{s.employee_id}</span>
                           </div>
                         </motion.div>
-                      ))}
+                      );})}
                     </div>
                   </motion.div>
                 ))}
@@ -1790,6 +1886,24 @@ export default function AllStaffPage() {
                         onChange={(e) => setFormData(p => ({ ...p, designation: e.target.value }))} placeholder="e.g. Head Chef" />
                       <InputField label="Hourly Rate (£)" icon={PoundSterling} value={formData.hourly_rate}
                         onChange={(e) => setFormData(p => ({ ...p, hourly_rate: e.target.value }))} placeholder="e.g. 11.50" type="number" />
+                      {canTransfer && (
+                        <div className="space-y-2 group">
+                          <label className="text-sm font-medium tracking-wide text-white/70 flex items-center gap-2">
+                            <Store size={14} className="text-[#D0B079]" />
+                            Assigned Restaurant
+                          </label>
+                          <select
+                            value={formData.restaurant_id || ""}
+                            onChange={(e) => setFormData(p => ({ ...p, restaurant_id: e.target.value }))}
+                            className="w-full px-5 py-4 bg-white/[0.03] border border-white/[0.08] rounded-2xl text-white font-medium focus:outline-none focus:ring-4 focus:ring-[#D0B079]/20 focus:border-[#D0B079]/40 transition-all text-base cursor-pointer [&>option]:bg-[#0b1a3d] [&>option]:text-white"
+                          >
+                            <option value="">Select restaurant...</option>
+                            {restaurantsList.map((r) => (
+                              <option key={r.id} value={r.id}>{r.name}</option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                       <InputField label="Email" icon={Mail} value={formData.email} type="email"
@@ -1803,6 +1917,7 @@ export default function AllStaffPage() {
                       <InputField label="Date of Birth" icon={Calendar} value={formData.dob} type="date"
                         onChange={(e) => setFormData(p => ({ ...p, dob: e.target.value }))} />
                     </div>
+                    <StaffCooldownFields formData={formData} setFormData={setFormData} />
                   </div>
                 </div>
 
@@ -2275,6 +2390,14 @@ export default function AllStaffPage() {
           </div>
         )}
       </AnimatePresence>
+
+      <TransferRestaurantModal
+        open={!!transferTarget}
+        staffMember={transferTarget}
+        restaurants={restaurantsList}
+        restaurantsMap={restaurantsMap}
+        onClose={() => setTransferTarget(null)}
+      />
 
       <style>{`
         @media print {

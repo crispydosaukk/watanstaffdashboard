@@ -5,7 +5,7 @@ import Footer from "../../components/common/footer.jsx";
 import { db } from "../../lib/firebase";
 import { collection, doc, getDoc, updateDoc, onSnapshot, setDoc } from "firebase/firestore";
 import { motion, AnimatePresence } from "framer-motion";
-import { Settings as SettingsIcon, Save, Loader2, MapPin, Navigation, HelpCircle, ChevronDown, Store, Clock } from "lucide-react";
+import { Settings as SettingsIcon, Save, Loader2, MapPin, Navigation, HelpCircle, ChevronDown, Store, Clock, Timer } from "lucide-react";
 import { usePopup } from "../../context/PopupContext";
 import { useAuth } from "../../context/AuthContext.jsx";
 import { Mail, Plus, Trash2, ToggleLeft, ToggleRight } from "lucide-react";
@@ -24,6 +24,9 @@ export default function Settings() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [radius, setRadius] = useState("50");
   const [autoLogoutHours, setAutoLogoutHours] = useState("15");
+  const [shiftCooldownEnabled, setShiftCooldownEnabled] = useState(false);
+  const [maxConnectedShiftHours, setMaxConnectedShiftHours] = useState("13");
+  const [reclockInCooldownHours, setReclockInCooldownHours] = useState("6");
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(false);
 
@@ -123,9 +126,19 @@ export default function Settings() {
           const data = restDoc.data();
           setRadius(data.geofence_radius !== undefined ? data.geofence_radius.toString() : "50");
           setAutoLogoutHours(data.auto_logout_hours !== undefined ? data.auto_logout_hours.toString() : "15");
+          setShiftCooldownEnabled(Boolean(data.shift_cooldown_enabled));
+          setMaxConnectedShiftHours(
+            data.max_connected_shift_hours !== undefined ? data.max_connected_shift_hours.toString() : "13"
+          );
+          setReclockInCooldownHours(
+            data.reclock_in_cooldown_hours !== undefined ? data.reclock_in_cooldown_hours.toString() : "6"
+          );
         } else {
           setRadius("50");
           setAutoLogoutHours("15");
+          setShiftCooldownEnabled(false);
+          setMaxConnectedShiftHours("13");
+          setReclockInCooldownHours("6");
         }
       } catch (err) {
         console.error("Error fetching restaurant settings:", err);
@@ -165,13 +178,41 @@ export default function Settings() {
         return;
       }
 
+      const numericMaxConnected = parseFloat(maxConnectedShiftHours);
+      const numericCooldown = parseFloat(reclockInCooldownHours);
+      if (shiftCooldownEnabled) {
+        if (isNaN(numericMaxConnected) || numericMaxConnected <= 0 || numericMaxConnected > 48) {
+          showPopup({
+            title: "Invalid Max Shift Hours",
+            message: "Please enter a valid connected shift total between 0.5 and 48 hours.",
+            type: "warning"
+          });
+          setSaving(false);
+          return;
+        }
+        if (isNaN(numericCooldown) || numericCooldown <= 0 || numericCooldown > 48) {
+          showPopup({
+            title: "Invalid Cooldown Hours",
+            message: "Please enter a valid re-clock-in wait duration between 0.25 and 48 hours.",
+            type: "warning"
+          });
+          setSaving(false);
+          return;
+        }
+      }
+
+      const settingsPayload = {
+        geofence_radius: numericRadius,
+        auto_logout_hours: numericHours,
+        shift_cooldown_enabled: shiftCooldownEnabled,
+        max_connected_shift_hours: !isNaN(numericMaxConnected) && numericMaxConnected > 0 ? numericMaxConnected : 13,
+        reclock_in_cooldown_hours: !isNaN(numericCooldown) && numericCooldown > 0 ? numericCooldown : 6,
+        updated_at: new Date()
+      };
+
       if (applyToAll && isSuper) {
         const promises = restaurants.map(r =>
-          updateDoc(doc(db, "restaurants", r.id), {
-            geofence_radius: numericRadius,
-            auto_logout_hours: numericHours,
-            updated_at: new Date()
-          })
+          updateDoc(doc(db, "restaurants", r.id), settingsPayload)
         );
         await Promise.all(promises);
         showPopup({
@@ -190,11 +231,7 @@ export default function Settings() {
           return;
         }
 
-        await updateDoc(doc(db, "restaurants", selectedRestaurant), {
-          geofence_radius: numericRadius,
-          auto_logout_hours: numericHours,
-          updated_at: new Date()
-        });
+        await updateDoc(doc(db, "restaurants", selectedRestaurant), settingsPayload);
 
         const restName = restaurants.find(r => r.id === selectedRestaurant)?.restaurant_name || "Restaurant";
         showPopup({
@@ -503,6 +540,87 @@ export default function Settings() {
                             <p className="leading-relaxed">
                               Staff will be automatically clocked out after working this many hours.
                               Default is <strong className="text-white">15 hours</strong>. Can be customized with decimal hours (e.g. 12.5).
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Dynamic Connected Shift Cooldown Rule */}
+                      <div className="border-t border-white/5 pt-6 space-y-6">
+                        <div className="flex items-center justify-between p-5 bg-white/[0.02] border border-white/[0.05] rounded-3xl">
+                          <div className="pr-4">
+                            <h4 className="text-sm font-bold text-white flex items-center gap-2">
+                              <Timer size={16} className="text-[#D0B079]" />
+                              Enforce Re-Clock-In Cooldown (Sum of Connected Shifts)
+                            </h4>
+                            <p className="text-xs text-white/50 mt-1">
+                              Block staff from clocking in again until the wait period passes after reaching the connected shift limit.
+                            </p>
+                          </div>
+                          <label className="flex items-center gap-3 cursor-pointer shrink-0">
+                            <div className="relative">
+                              <input
+                                type="checkbox"
+                                className="sr-only"
+                                checked={shiftCooldownEnabled}
+                                onChange={(e) => setShiftCooldownEnabled(e.target.checked)}
+                              />
+                              <div className={`w-12 h-6 rounded-full transition-colors ${shiftCooldownEnabled ? 'bg-emerald-500' : 'bg-white/10'}`}></div>
+                              <div className={`absolute top-1 left-1 w-4 h-4 bg-white rounded-full transition-all ${shiftCooldownEnabled ? 'translate-x-6' : ''}`}></div>
+                            </div>
+                          </label>
+                        </div>
+
+                        <div className={`grid grid-cols-1 md:grid-cols-2 gap-6 items-start transition-opacity ${shiftCooldownEnabled ? 'opacity-100' : 'opacity-50 pointer-events-none'}`}>
+                          <div className="space-y-2">
+                            <label className="block text-sm font-semibold tracking-wide text-white ml-1">
+                              Max Connected Shift Hours
+                            </label>
+                            <div className="relative group">
+                              <Clock className="absolute left-4 top-1/2 -translate-y-1/2 text-white/20 group-focus-within:text-[#D0B079] transition-colors" size={18} />
+                              <input
+                                type="number"
+                                name="max_connected_shift_hours"
+                                value={maxConnectedShiftHours}
+                                onChange={(e) => setMaxConnectedShiftHours(e.target.value)}
+                                placeholder="13"
+                                min="0.5"
+                                max="48"
+                                step="0.5"
+                                required={shiftCooldownEnabled}
+                                className="w-full pl-12 pr-4 py-3.5 bg-white/5 border border-white/[0.08] rounded-2xl text-white font-bold placeholder-white/10 focus:outline-none focus:ring-4 focus:ring-[#D0B079]/20 focus:border-[#D0B079]/40 transition-all hover:bg-white/10 shadow-inner"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="space-y-2">
+                            <label className="block text-sm font-semibold tracking-wide text-white ml-1">
+                              Wait Hours Before Next Clock-In
+                            </label>
+                            <div className="relative group">
+                              <Timer className="absolute left-4 top-1/2 -translate-y-1/2 text-white/20 group-focus-within:text-[#D0B079] transition-colors" size={18} />
+                              <input
+                                type="number"
+                                name="reclock_in_cooldown_hours"
+                                value={reclockInCooldownHours}
+                                onChange={(e) => setReclockInCooldownHours(e.target.value)}
+                                placeholder="6"
+                                min="0.25"
+                                max="48"
+                                step="0.25"
+                                required={shiftCooldownEnabled}
+                                className="w-full pl-12 pr-4 py-3.5 bg-white/5 border border-white/[0.08] rounded-2xl text-white font-bold placeholder-white/10 focus:outline-none focus:ring-4 focus:ring-[#D0B079]/20 focus:border-[#D0B079]/40 transition-all hover:bg-white/10 shadow-inner"
+                              />
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="bg-white/[0.02] border border-white/[0.05] rounded-2xl p-4 flex gap-3 text-xs text-white/60">
+                          <HelpCircle className="text-[#D0B079] shrink-0" size={18} />
+                          <div>
+                            <p className="font-bold text-white mb-1">How Connected Shifts Work</p>
+                            <p className="leading-relaxed">
+                              If <strong className="text-white">Max Connected Shift Hours</strong> is <strong className="text-white">{maxConnectedShiftHours || 13}h</strong> and <strong className="text-white">Wait Hours</strong> is <strong className="text-white">{reclockInCooldownHours || 6}h</strong>, all shifts without a full {reclockInCooldownHours || 6}h break between them are summed together. Once the total reaches {maxConnectedShiftHours || 13}h and the employee clocks out, they cannot clock in again for {reclockInCooldownHours || 6}h. You can also set per-employee overrides or manually unlock an employee from Staff Management.
                             </p>
                           </div>
                         </div>

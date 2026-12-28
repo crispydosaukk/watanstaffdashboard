@@ -1,9 +1,28 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Allow any logged-in staff member to read/write to the dashboard collections
-    match /{document=**} {
-      allow read, write: if request.auth != null;
+    function isDashboardUser() {
+      return request.auth != null &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function canStaffClockIn() {
+      let staffPath = /databases/$(database)/documents/staff/$(request.auth.uid);
+      let staffData = exists(staffPath) ? get(staffPath).data : {};
+      let isExempt = staffData.get('cooldown_exempt', false) == true;
+      let lockUntil = staffData.get('next_allowed_clock_in_at', null);
+      return isDashboardUser() || isExempt || lockUntil == null || request.time >= lockUntil;
+    }
+
+    // Enforce cooldown lock when a staff member creates a new clock-in record
+    match /attendance/{attendanceId} {
+      allow read, update, delete: if request.auth != null;
+      allow create: if request.auth != null && canStaffClockIn();
+    }
+
+    // Allow any logged-in staff/dashboard user to read/write all other collections
+    match /{collectionName}/{docPath=**} {
+      allow read, write: if request.auth != null && collectionName != 'attendance';
     }
   }
 }
