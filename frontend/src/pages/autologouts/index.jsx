@@ -558,10 +558,17 @@ export default function AutoLogoutsPage() {
                             <div className="flex flex-col items-end">
                               <span className="text-sm font-black text-violet-400 flex items-center gap-2">
                                 <Clock size={12} className="text-violet-400/50" />
-                                --
+                                {staff.clock_out?.toDate
+                                  ? staff.clock_out.toDate().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
+                                  : (staff.clock_out ? new Date(staff.clock_out).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true }) : '-')}
                               </span>
-                              <span className="text-[10px] text-violet-400/50 mt-0.5">
-                                (Auto Logouted)
+                              <span className="text-[10px] text-white/40 mt-0.5">
+                                {staff.clock_out?.toDate
+                                  ? staff.clock_out.toDate().toLocaleDateString('en-GB')
+                                  : (staff.clock_out ? new Date(staff.clock_out).toLocaleDateString('en-GB') : '')}
+                              </span>
+                              <span className="text-[10px] text-violet-400/70 mt-0.5">
+                                (Auto Logout)
                               </span>
                             </div>
                           </td>

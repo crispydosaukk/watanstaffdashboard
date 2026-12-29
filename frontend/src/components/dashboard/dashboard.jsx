@@ -412,6 +412,8 @@ export default function Dashboard() {
       const staffDoc = staffList.find(s => s.id === r.staff_id);
       const restId = r.restaurant_id || staffDoc?.restaurant_id || staffDoc?.created_by;
       const restDoc = restaurants.find(res => String(res.id) === String(restId));
+      const autoLogoutEnabled = restDoc?.auto_logout_enabled !== false;
+      if (!autoLogoutEnabled) return true;
       const autoLogoutHours = restDoc?.auto_logout_hours ? parseFloat(restDoc.auto_logout_hours) : 15;
       
       const autoLogout = getAutoLogoutTime(cinDate, autoLogoutHours);
@@ -1629,9 +1631,9 @@ export default function Dashboard() {
                                 <span className="text-emerald-400 font-mono text-sm font-bold">{formatTimeShort(actualIn)}</span>
                               </td>
                               <td className="px-4 py-4">
-                                <span className="text-rose-400 font-mono text-sm font-bold">{actualOut ? (act.location_out === "System Auto-Logout" && (!act.edit_reason || act.edit_reason.trim() === "") ? "--" : formatTimeShort(actualOut)) : '--:--'}</span>
+                                <span className="text-rose-400 font-mono text-sm font-bold">{actualOut ? formatTimeShort(actualOut) : '--:--'}</span>
                                 {actualOut && act.location_out === "System Auto-Logout" && (!act.edit_reason || act.edit_reason.trim() === "") && (
-                                  <span className="text-[9px] uppercase tracking-widest text-white/40 block mt-1">(Auto Logouted)</span>
+                                  <span className="text-[9px] uppercase tracking-widest text-white/40 block mt-1">(Auto Logout)</span>
                                 )}
                               </td>
                               <td className="px-4 py-4">
