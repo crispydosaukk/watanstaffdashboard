@@ -7,7 +7,7 @@ import {
 import { useNavigate } from "react-router-dom";
 import {
   Users, ArrowRight, CheckCircle, Clock, X, Check,
-  TrendingUp, TrendingDown, PoundSterling, ChevronDown, LayoutDashboard, XCircle, Shield, Calendar, Filter, Search, User, AlertTriangle, BellRing, Loader2, Store, Send, History
+  TrendingUp, TrendingDown, PoundSterling, ChevronDown, LayoutDashboard, XCircle, Shield, Calendar, Filter, Search, User, AlertTriangle, BellRing, Loader2, Store, Send, History, FileSpreadsheet
 } from "lucide-react";
 
 
@@ -21,6 +21,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { usePopup } from "../../context/PopupContext";
 import { useAuth } from "../../context/AuthContext";
 import { sendPushNotification } from "../../utils/fcm";
+import { exportAttendanceExcel } from "../../utils/excelExport";
 
 
 // --- Helpers ---
@@ -119,6 +120,7 @@ export default function Dashboard() {
     active_now: 0,
     pending_clockouts: [],
     completed_shifts: [],
+    filtered_attendance: [],
     total_hours_period: "0.0",
     recent_activity: [],
     weekly_data: [],
@@ -511,6 +513,7 @@ export default function Dashboard() {
       active_now: activeNowCount,
       pending_clockouts: pendingClockouts,
       completed_shifts: completedShiftsList,
+      filtered_attendance: filteredAttendance,
       total_hours_period: totalHoursPeriod,
       recent_activity: recentActivity,
       weekly_data: weeklyData
@@ -1319,6 +1322,41 @@ export default function Dashboard() {
                       )}
                     </AnimatePresence>
                   </div>
+
+                  {isSuper && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const records = stats.filtered_attendance || [];
+                        if (records.length === 0) {
+                          showPopup({
+                            title: "No Records",
+                            message: "No attendance records found for the selected filters.",
+                            type: "info",
+                          });
+                          return;
+                        }
+                        const rMap = {};
+                        restaurants.forEach((r) => {
+                          rMap[String(r.id)] = r.restaurant_name || "Unknown";
+                        });
+                        const branchName = selectedRestaurant
+                          ? (rMap[String(selectedRestaurant)] || "Branch").replace(/[^a-zA-Z0-9_-]+/g, "_")
+                          : "All_Branches";
+                        exportAttendanceExcel({
+                          records,
+                          staffList: allStaffList,
+                          restaurantsMap: rMap,
+                          filenamePrefix: `Watan_Attendance_${branchName}`,
+                        });
+                      }}
+                      className="w-full sm:w-auto flex items-center justify-center gap-2.5 px-5 py-3.5 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 rounded-2xl font-semibold text-sm tracking-wider shadow-xl transition-all whitespace-nowrap"
+                      title="Download filtered attendance as Excel (.xlsx)"
+                    >
+                      <FileSpreadsheet size={18} />
+                      Download Excel
+                    </button>
+                  )}
                 </div>
               </div>
 

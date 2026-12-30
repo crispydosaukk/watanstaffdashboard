@@ -4,13 +4,14 @@ import { getCalculatedTime, calcCalculatedMinutes } from "../../utils/timeRoundi
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Edit2, Save, Loader2, User, Camera, Briefcase, Shield, Calendar, Eye, EyeOff, Clock, XCircle, Plus,
-  Users, Search, X, Building2, Phone, Mail, ShieldCheck, ShieldOff, ChevronRight, Printer, FileText, Download, Bell, Store, PoundSterling, Trash2, Send, ArrowLeftRight, Lock, Unlock
+  Users, Search, X, Building2, Phone, Mail, ShieldCheck, ShieldOff, ChevronRight, Printer, FileText, Download, FileSpreadsheet, Bell, Store, PoundSterling, Trash2, Send, ArrowLeftRight, Lock, Unlock
 } from "lucide-react";
 import Header from "../../components/common/header.jsx";
 import Sidebar from "../../components/common/sidebar.jsx";
 import TransferRestaurantModal from "../../components/common/TransferRestaurantModal.jsx";
 import StaffCooldownFields from "../../components/common/StaffCooldownFields.jsx";
 import { canTransferStaff } from "../../utils/staffTransfer";
+import { exportAttendanceExcel } from "../../utils/excelExport";
 import {
   buildCooldownStaffPayload,
   formatCooldownRemaining,
@@ -648,6 +649,111 @@ export default function AllStaffPage() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const [exportingExcel, setExportingExcel] = useState(false);
+
+  const filterRecordsByDate = (recs) => {
+    let out = recs;
+    if (attendanceFilters.from) {
+      const [fy, fm, fd] = attendanceFilters.from.split("-").map(Number);
+      const fromDate = new Date(fy, fm - 1, fd, 0, 0, 0, 0);
+      out = out.filter((r) => {
+        const d = r.clock_in?.toDate ? r.clock_in.toDate() : new Date(r.clock_in);
+        return d >= fromDate;
+      });
+    }
+    if (attendanceFilters.to) {
+      const [ty, tm, td] = attendanceFilters.to.split("-").map(Number);
+      const toDate = new Date(ty, tm - 1, td, 23, 59, 59, 999);
+      out = out.filter((r) => {
+        const d = r.clock_in?.toDate ? r.clock_in.toDate() : new Date(r.clock_in);
+        return d <= toDate;
+      });
+    }
+    return out;
+  };
+
+  const handleDownloadFilteredExcel = async () => {
+    if (!isSuper) return;
+    setExportingExcel(true);
+    try {
+      const q =
+        filterRestaurant !== "all"
+          ? query(collection(db, "attendance"), where("restaurant_id", "==", filterRestaurant))
+          : query(collection(db, "attendance"));
+
+      const snapshot = await getDocs(q);
+      let records = snapshot.docs.map((d) => ({
+        id: d.id,
+        ...d.data(),
+        clock_in: d.data().clock_in?.toDate ? d.data().clock_in.toDate() : d.data().clock_in,
+        clock_out: d.data().clock_out?.toDate ? d.data().clock_out.toDate() : d.data().clock_out,
+      }));
+
+      const allowedStaffIds = new Set(filtered.map((s) => s.id));
+      records = records.filter((r) => allowedStaffIds.has(r.staff_id));
+      records = filterRecordsByDate(records);
+
+      if (records.length === 0) {
+        showPopup({
+          title: "No Records",
+          message: "No attendance records found for the selected filters.",
+          type: "info",
+        });
+        return;
+      }
+
+      const branchLabel =
+        filterRestaurant !== "all"
+          ? (restaurantsMap[filterRestaurant] || "Branch").replace(/[^a-zA-Z0-9_-]+/g, "_")
+          : "All_Branches";
+
+      exportAttendanceExcel({
+        records,
+        staffList: staff,
+        restaurantsMap,
+        filenamePrefix: `Watan_Attendance_${branchLabel}`,
+      });
+    } catch (err) {
+      console.error("Excel Export Error:", err);
+      showPopup({ title: "Export Failed", message: "Failed to download Excel sheet.", type: "error" });
+    } finally {
+      setExportingExcel(false);
+    }
+  };
+
+  const handleDownloadReportModalExcel = () => {
+    if (!isSuper) return;
+    const isIndividualView = attendanceData?.staff?.id && attendanceData.staff.id !== "all";
+    let records = attendanceData?.records || [];
+
+    if (!isIndividualView) {
+      records = records.filter((r) => {
+        if (reportRestaurantFilter !== "all" && r.restaurant_id !== reportRestaurantFilter) return false;
+        if (reportEmployeeFilter !== "all" && r.staff_id !== reportEmployeeFilter) return false;
+        return true;
+      });
+    }
+    records = filterRecordsByDate(records);
+
+    if (records.length === 0) {
+      showPopup({
+        title: "No Records",
+        message: "No attendance records found for the selected filters.",
+        type: "info",
+      });
+      return;
+    }
+
+    exportAttendanceExcel({
+      records,
+      staffList: staff,
+      restaurantsMap,
+      filenamePrefix: isIndividualView
+        ? `Watan_Attendance_${(attendanceData.staff.full_name || "Staff").replace(/[^a-zA-Z0-9_-]+/g, "_")}`
+        : "Watan_Attendance_Report",
+    });
   };
 
   const handleToggleStatus = async (id, currentStatus) => {
@@ -1303,6 +1409,17 @@ export default function AllStaffPage() {
                 >
                   <Printer size={18} /> Summary Report
                 </button>
+                {isSuper && (
+                  <button
+                    onClick={handleDownloadFilteredExcel}
+                    disabled={exportingExcel}
+                    className="px-6 py-3.5 rounded-xl text-[15px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 transition-all flex items-center gap-2 disabled:opacity-50"
+                    title="Download filtered attendance as Excel (.xlsx)"
+                  >
+                    {exportingExcel ? <Loader2 size={18} className="animate-spin" /> : <FileSpreadsheet size={18} />}
+                    {exportingExcel ? "Exporting..." : "Download Excel"}
+                  </button>
+                )}
                 <span className="px-6 py-3.5 rounded-xl text-[15px] font-bold bg-white/5 text-[#D0B079] border border-[#D0B079]/20">
                   {restaurants.length} Restaurants
                 </span>
@@ -1960,6 +2077,14 @@ export default function AllStaffPage() {
                       {restaurants.length} Restaurants
                     </p>
                   </div>
+                  {isSuper && (
+                    <button
+                      onClick={handleDownloadReportModalExcel}
+                      className="px-5 py-3 bg-emerald-500 text-slate-900 font-bold rounded-xl text-xs flex items-center gap-2 hover:bg-emerald-400 transition-all"
+                    >
+                      <FileSpreadsheet size={14} /> Download Excel
+                    </button>
+                  )}
                   <button 
                     onClick={handleEmailReport} 
                     disabled={sendingEmail}
